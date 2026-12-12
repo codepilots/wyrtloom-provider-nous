@@ -22,6 +22,7 @@ use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, MessageRole, ModelDescriptor,
     ProviderError, Usage,
 };
+use wyrtloom_core::settings::{Field, Settings};
 use wyrtloom_core::types::{ModelId, Money};
 
 /// Default Nous Portal inference base URL (note: the *inference* host, not the portal).
@@ -29,6 +30,15 @@ pub const NOUS_BASE_URL: &str = "https://inference-api.nousresearch.com/v1";
 
 /// Environment variable read by [`NousProvider::from_env`].
 pub const API_KEY_ENV: &str = "NOUS_API_KEY";
+
+/// What a page can show about this plugin. The model is in `[provider]`.
+pub fn settings() -> Settings {
+    Settings {
+        title: "Nous",
+        about: "Nous Research. Cards, and files on them, are sent there.",
+        fields: vec![Field::secret("api_key", "Key", "Set NOUS_API_KEY where Wyrtloom is started. Not needed with a local hermes proxy.", API_KEY_ENV)],
+    }
+}
 
 /// Nous API hard limit on `max_tokens` (OpenAPI: 1–32000).
 const MAX_TOKENS_CEILING: u32 = 32_000;

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `settings` describes the plugin for the dashboard: whether its key is set, never the key.
+
 ### Added
 - A Nous Portal login can be used through `hermes proxy`: on loopback no key is needed
   (`NousProvider::via_local_proxy`, or `from_env_at` with `NOUS_API_KEY` unset). If the proxy is
