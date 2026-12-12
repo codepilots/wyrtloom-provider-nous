@@ -7,7 +7,7 @@
 //!
 //! Security posture mirrors the in-tree `plugin-provider-ollama` reference:
 //!   * HTTPS-only base URL allowlist (SSRF guard) — cf. Ollama finding 006
-//!   * 30s request timeout, redirects disabled — finding 006
+//!   * bounded request timeout, redirects disabled — finding 006
 //!   * transport/HTTP errors mapped to opaque [`ProviderError`] categories — finding 021
 //!   * model output stripped of ANSI/control sequences before return — finding 007
 //!
@@ -37,10 +37,24 @@ const MAX_TOKENS_CEILING: u32 = 32_000;
 /// (memory-DoS guard).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Longer replies get no more time than this many tokens do.
+const MAX_WAIT_TOKENS: u32 = 16 * 1024;
+
+/// What is reported when the local proxy has no usable portal sign-in.
+const PROXY_SIGNED_OUT: &str = "the local proxy is not signed in to the Nous Portal; \
+    run `hermes auth add nous --type oauth`";
+
+/// How long to wait for a reply of at most `tokens`: 30 seconds, and then a pace of 20
+/// tokens a second. The reply arrives all at once, so a long one needs more time.
+fn patience(tokens: u32) -> Duration {
+    Duration::from_secs(30 + u64::from(tokens.min(MAX_WAIT_TOKENS) / 20))
+}
+
 /// A Wyrtloom LLM provider backed by the Nous Portal inference API.
 pub struct NousProvider {
     base_url: String,
-    api_key: String,
+    /// `None` for a local proxy that adds the credential itself.
+    api_key: Option<String>,
     client: reqwest::blocking::Client,
 }
 
@@ -48,15 +62,30 @@ impl NousProvider {
     /// Construct a provider for an explicit `api_key` and `base_url`.
     ///
     /// `base_url` must be `https://…` (or `http://localhost`/`http://127.0.0.1` for a
-    /// local mock server in tests). The HTTP client is hardened: 30s timeout, no
+    /// local mock server in tests). The HTTP client is hardened: bounded timeout, no
     /// redirect following.
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Result<Self, String> {
-        let base_url = base_url.into();
-        validate_base_url(&base_url)?;
         let api_key = api_key.into();
         if api_key.trim().is_empty() {
             return Err("Nous API key must not be empty".to_string());
         }
+        Self::build(Some(api_key), base_url.into())
+    }
+
+    /// Construct for a proxy on this machine that is signed in to the Nous Portal and
+    /// adds the credential itself, such as `hermes proxy start`. Loopback only, and
+    /// nothing is sent as a credential.
+    pub fn via_local_proxy(base_url: impl Into<String>) -> Result<Self, String> {
+        let base_url = base_url.into();
+        validate_base_url(&base_url)?;
+        if !is_loopback(&base_url) {
+            return Err("only a proxy on this machine can be used without an API key".to_string());
+        }
+        Self::build(None, base_url)
+    }
+
+    fn build(api_key: Option<String>, base_url: String) -> Result<Self, String> {
+        validate_base_url(&base_url)?;
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             // LLM APIs never redirect; following one would enable SSRF (cf. finding 006).
@@ -83,6 +112,8 @@ impl NousProvider {
     /// a local mock. Otherwise anyone able to edit the configuration, but not to
     /// read the environment, could collect the key by pointing `base_url` at a
     /// server of their own. Use [`new`](Self::new) to pair a key with another host.
+    ///
+    /// On loopback the key may be missing: see [`via_local_proxy`](Self::via_local_proxy).
     pub fn from_env_at(base_url: &str) -> Result<Self, String> {
         Self::with_env_key(std::env::var(API_KEY_ENV).ok(), base_url)
     }
@@ -94,9 +125,31 @@ impl NousProvider {
                 "{API_KEY_ENV} is only sent to {NOUS_BASE_URL} or loopback; refusing this base_url"
             ));
         }
+        if key.is_none() && is_loopback(base_url) {
+            return Self::via_local_proxy(base_url);
+        }
         let key = key.ok_or_else(|| format!("environment variable {API_KEY_ENV} is not set"))?;
         // A stray newline would otherwise make every request fail as a "network error".
         Self::new(key.trim(), base_url)
+    }
+
+    fn authorized(
+        &self,
+        req: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        match &self.api_key {
+            Some(key) => req.bearer_auth(key),
+            None => req,
+        }
+    }
+
+    /// Like [`map_status`], but a refusal by a local proxy is about its own sign-in,
+    /// not about a key of ours.
+    fn failure(&self, status: u16) -> Option<ProviderError> {
+        match status {
+            401 if self.api_key.is_none() => Some(ProviderError::Provider(PROXY_SIGNED_OUT.into())),
+            _ => map_status(status),
+        }
     }
 }
 
@@ -110,16 +163,16 @@ impl LlmProvider for NousProvider {
         let body = build_chat_body(&req);
         let url = format!("{}/chat/completions", self.base_url);
 
+        let wait = patience(req.max_output_tokens);
         let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
+            .authorized(self.client.post(&url))
+            .timeout(wait)
             .json(&body)
             .send()
             // Categorise transport failures without leaking host/internal detail (finding 021).
             .map_err(|e| {
                 if e.is_timeout() {
-                    ProviderError::Transport("connection timed out".into())
+                    ProviderError::Transport(format!("no reply within {} seconds", wait.as_secs()))
                 } else if e.is_connect() {
                     ProviderError::Transport("connection refused".into())
                 } else {
@@ -127,7 +180,7 @@ impl LlmProvider for NousProvider {
                 }
             })?;
 
-        if let Some(err) = map_status(resp.status().as_u16()) {
+        if let Some(err) = self.failure(resp.status().as_u16()) {
             return Err(err);
         }
 
@@ -140,7 +193,7 @@ impl LlmProvider for NousProvider {
 
     fn models(&self) -> Vec<ModelDescriptor> {
         let url = format!("{}/models", self.base_url);
-        let Ok(resp) = self.client.get(&url).bearer_auth(&self.api_key).send() else {
+        let Ok(resp) = self.authorized(self.client.get(&url)).send() else {
             return vec![];
         };
         if map_status(resp.status().as_u16()).is_some() {
@@ -249,7 +302,12 @@ fn may_receive_env_key(base_url: &str) -> bool {
     let (Ok(url), Ok(hosted)) = (url::Url::parse(base_url), url::Url::parse(NOUS_BASE_URL)) else {
         return false;
     };
-    url.origin() == hosted.origin() || matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+    url.origin() == hosted.origin() || is_loopback(base_url)
+}
+
+fn is_loopback(base_url: &str) -> bool {
+    url::Url::parse(base_url)
+        .is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1")))
 }
 
 /// Map an internal [`MessageRole`] to the Nous/OpenAI wire role string.
@@ -699,6 +757,77 @@ mod tests {
         assert!(err.contains(API_KEY_ENV), "{err}");
         assert!(NousProvider::with_env_key(Some(" \n".into()), NOUS_BASE_URL).is_err());
         let p = NousProvider::with_env_key(Some("sk-test\n".into()), NOUS_BASE_URL).unwrap();
-        assert_eq!(p.api_key, "sk-test");
+        assert_eq!(p.api_key.as_deref(), Some("sk-test"));
+    }
+
+    /// Answers one request with `status` and returns the provider and what was sent.
+    fn one_answer(
+        key: Option<&str>,
+        status: &'static str,
+        body: &'static str,
+    ) -> (NousProvider, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut sent = String::new();
+            let mut buf = [0; 4096];
+            // The body is JSON and the last thing sent.
+            while !sent.ends_with('}') {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "request ended early: {sent}");
+                sent.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            write!(conn, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            sent.to_lowercase()
+        });
+        (NousProvider::with_env_key(key.map(String::from), &url).unwrap(), server)
+    }
+
+    const REPLY: &str = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
+
+    #[test]
+    fn a_local_proxy_is_used_without_a_key() {
+        let (p, server) = one_answer(None, "200 OK", REPLY);
+        assert_eq!(p.generate(req("Hermes-4-70B", 16)).unwrap().full_text(), "hi");
+        let sent = server.join().unwrap();
+        assert!(sent.starts_with("post /v1/chat/completions"), "{sent}");
+        assert!(!sent.contains("authorization"), "{sent}");
+
+        let (p, server) = one_answer(Some("sk-test"), "200 OK", REPLY);
+        p.generate(req("Hermes-4-70B", 16)).unwrap();
+        assert!(server.join().unwrap().contains("authorization: bearer sk-test"));
+    }
+
+    #[test]
+    fn only_loopback_may_go_without_a_key() {
+        for bad in [NOUS_BASE_URL, "https://evil.example/v1", "http://localhost.evil.example/v1"] {
+            assert!(NousProvider::via_local_proxy(bad).is_err(), "{bad}");
+            assert!(NousProvider::with_env_key(None, bad).is_err(), "{bad}");
+        }
+        // A key that is set but empty is a mistake, not a choice for the proxy.
+        assert!(NousProvider::with_env_key(Some(" ".into()), "http://127.0.0.1:8645/v1").is_err());
+    }
+
+    #[test]
+    fn a_signed_out_proxy_says_what_to_do_and_leaks_nothing() {
+        let body = r#"{"error":{"message":"secret detail"}}"#;
+        let (p, server) = one_answer(None, "401 Unauthorized", body);
+        let err = p.generate(req("Hermes-4-70B", 16)).unwrap_err().to_string();
+        server.join().unwrap();
+        assert!(err.contains("hermes auth add nous") && !err.contains("secret"), "{err}");
+
+        let (p, server) = one_answer(Some("sk-test"), "401 Unauthorized", body);
+        let err = p.generate(req("Hermes-4-70B", 16)).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, ProviderError::Unauthorized), "{err}");
+    }
+
+    #[test]
+    fn longer_replies_are_waited_for_longer_but_not_forever() {
+        assert_eq!(patience(0).as_secs(), 30);
+        assert_eq!(patience(8192).as_secs(), 439);
+        assert_eq!(patience(u32::MAX), patience(MAX_WAIT_TOKENS));
     }
 }

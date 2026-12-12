@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- A Nous Portal login can be used through `hermes proxy`: on loopback no key is needed
+  (`NousProvider::via_local_proxy`, or `from_env_at` with `NOUS_API_KEY` unset). If the proxy is
+  signed out, the error says how to sign in.
+
+### Changed
+- Waits 30 seconds plus 1 second per 20 tokens allowed, instead of always 30 seconds.
+
 ### Security
 - `NousProvider::from_env_at(base_url)` pairs `NOUS_API_KEY` with a configured base URL, and
   refuses any origin but the hosted endpoint or loopback, so that editing a host's config

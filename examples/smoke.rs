@@ -3,6 +3,9 @@
 //! Requires a funded API key:
 //!     NOUS_API_KEY=sk-... cargo run --example smoke
 //!
+//! Or, with `hermes proxy start` running and signed in to the portal, no key:
+//!     NOUS_BASE_URL=http://127.0.0.1:8645/v1 cargo run --example smoke
+//!
 //! Optionally override the model:  NOUS_MODEL=Hermes-4-70B cargo run --example smoke
 //!
 //! Prints the model's reply, the reported token usage, and the computed cost.
@@ -10,10 +13,11 @@
 //! from the published OpenAPI spec) match the OpenAI-standard assumption.
 
 use wyrtloom_core::provider::{GenerationRequest, LlmProvider, Message};
-use wyrtloom_provider_nous::NousProvider;
+use wyrtloom_provider_nous::{NousProvider, NOUS_BASE_URL};
 
 fn main() {
-    let provider = match NousProvider::from_env() {
+    let base_url = std::env::var("NOUS_BASE_URL").unwrap_or_else(|_| NOUS_BASE_URL.to_string());
+    let provider = match NousProvider::from_env_at(&base_url) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("setup error: {e}");

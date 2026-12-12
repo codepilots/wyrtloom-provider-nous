@@ -99,7 +99,7 @@ than vendored, so every plugin shares the same audited implementation
 
 ### Transport hardening (lib.rs:60–67, 99–107, 241–256)
 
-- **30-second timeout** on the blocking client (lib.rs:61).
+- **Bounded timeout**: 30 seconds, plus 1 second per 20 output tokens allowed, up to 16384 tokens.
 - **Redirects disabled** (`redirect::Policy::none()`, lib.rs:63) — an LLM API
   never legitimately redirects, and following one would be an SSRF vector.
 - **`rustls-tls`**, not native-tls: `reqwest` is built with
@@ -124,6 +124,12 @@ keys are rejected at construction (lib.rs:57–59).
 Hosts that take `base_url` from configuration must use `from_env_at`: it sends the
 environment key only to the hosted endpoint's exact origin or to loopback. `new` has no
 such limit, because its caller supplies the key and the URL together.
+
+### Portal login through a local proxy
+
+With no key, the plugin only accepts a loopback `base_url` and sends no credential. The login stays
+in Hermes, whose proxy adds it. The proxy serves every program on the machine, and whatever listens on
+that port sees the prompts, so run it only on a machine you trust.
 
 ### Budget enforcement (lib.rs:86–88, 222–223)
 

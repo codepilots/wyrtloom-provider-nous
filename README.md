@@ -40,6 +40,21 @@ println!("{}", resp.full_text());
 println!("tokens in/out: {}/{}", resp.usage.input_tokens, resp.usage.output_tokens);
 ```
 
+## Using a Nous Portal login instead of a key
+
+The portal has no public OAuth for other apps. Hermes Agent has a login of its own, and a local proxy
+that lets other apps use it:
+
+```bash
+hermes auth add nous --type oauth   # once; opens the browser
+hermes proxy start                  # keep running; listens on 127.0.0.1:8645
+NOUS_BASE_URL=http://127.0.0.1:8645/v1 cargo run --example smoke
+```
+
+In Wyrtloom, set `base_url = "http://127.0.0.1:8645/v1"` and leave `NOUS_API_KEY` unset. The proxy
+adds the credential and refreshes it; this plugin never sees it. Without a key, only `localhost` and
+`127.0.0.1` are accepted. Any program on the machine can use the proxy while it runs.
+
 ## Wiring `wyrtloom-core`
 
 By default this crate uses a **path dependency** on a sibling checkout of the Wyrtloom monorepo:
@@ -58,7 +73,7 @@ wyrtloom-core = { git = "https://github.com/codepilots/wyrtloom.git", rev = "<sh
 
 Mirrors the hardening of the in-tree `plugin-provider-ollama`:
 
-- HTTPS-only base URL allowlist (SSRF guard); 30s timeout; redirects disabled.
+- HTTPS-only base URL allowlist (SSRF guard); bounded timeout; redirects disabled.
 - HTTP/transport errors mapped to opaque `ProviderError` categories — no response body is echoed.
 - Model output is stripped of ANSI/control sequences before return (terminal-injection guard).
 
