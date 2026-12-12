@@ -121,6 +121,10 @@ or an explicit constructor (`new`/`hosted`, lib.rs:53/70). It is sent only as an
 logged** — error messages are opaque and never include the key. Empty/whitespace
 keys are rejected at construction (lib.rs:57–59).
 
+Hosts that take `base_url` from configuration must use `from_env_at`: it sends the
+environment key only to the hosted endpoint's exact origin or to loopback. `new` has no
+such limit, because its caller supplies the key and the URL together.
+
 ### Budget enforcement (lib.rs:86–88, 222–223)
 
 - A **zero output budget is rejected before any network call** with

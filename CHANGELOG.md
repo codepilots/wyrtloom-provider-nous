@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+- `NousProvider::from_env_at(base_url)` pairs `NOUS_API_KEY` with a configured base URL, and
+  refuses any origin but the hosted endpoint or loopback, so that editing a host's config
+  cannot redirect the key to another server.
+- Surrounding whitespace in `NOUS_API_KEY` is trimmed; a trailing newline used to make every
+  request fail as a network error.
+
 ## v0.1.0 — 2026-06-14
 
 Initial release: a Wyrtloom `LlmProvider` plugin for the Nous Portal inference API.

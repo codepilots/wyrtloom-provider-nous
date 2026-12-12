@@ -73,9 +73,30 @@ impl NousProvider {
 
     /// Construct from the `NOUS_API_KEY` environment variable, targeting the hosted endpoint.
     pub fn from_env() -> Result<Self, String> {
-        let key = std::env::var(API_KEY_ENV)
-            .map_err(|_| format!("environment variable {API_KEY_ENV} is not set"))?;
-        Self::hosted(key)
+        Self::from_env_at(NOUS_BASE_URL)
+    }
+
+    /// Construct from the `NOUS_API_KEY` environment variable and a `base_url`
+    /// taken from configuration.
+    ///
+    /// The key is only ever sent to the hosted Nous endpoint, or to loopback for
+    /// a local mock. Otherwise anyone able to edit the configuration, but not to
+    /// read the environment, could collect the key by pointing `base_url` at a
+    /// server of their own. Use [`new`](Self::new) to pair a key with another host.
+    pub fn from_env_at(base_url: &str) -> Result<Self, String> {
+        Self::with_env_key(std::env::var(API_KEY_ENV).ok(), base_url)
+    }
+
+    fn with_env_key(key: Option<String>, base_url: &str) -> Result<Self, String> {
+        validate_base_url(base_url)?;
+        if !may_receive_env_key(base_url) {
+            return Err(format!(
+                "{API_KEY_ENV} is only sent to {NOUS_BASE_URL} or loopback; refusing this base_url"
+            ));
+        }
+        let key = key.ok_or_else(|| format!("environment variable {API_KEY_ENV} is not set"))?;
+        // A stray newline would otherwise make every request fail as a "network error".
+        Self::new(key.trim(), base_url)
     }
 }
 
@@ -220,6 +241,15 @@ fn validate_base_url(raw: &str) -> Result<(), String> {
             redact_url(&parsed)
         ))
     }
+}
+
+/// Whether the ambient API key may be sent to `base_url`: the hosted endpoint's
+/// exact origin, or loopback.
+fn may_receive_env_key(base_url: &str) -> bool {
+    let (Ok(url), Ok(hosted)) = (url::Url::parse(base_url), url::Url::parse(NOUS_BASE_URL)) else {
+        return false;
+    };
+    url.origin() == hosted.origin() || matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
 }
 
 /// Map an internal [`MessageRole`] to the Nous/OpenAI wire role string.
@@ -636,5 +666,39 @@ mod tests {
             10
         );
         assert!(models[2].cost_per_input_token.is_none());
+    }
+
+    #[test]
+    fn env_key_is_only_paired_with_the_hosted_endpoint_or_loopback() {
+        let key = || Some("sk-test".to_string());
+        for ok in [
+            NOUS_BASE_URL,
+            "https://INFERENCE-API.nousresearch.com:443/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080",
+        ] {
+            assert!(NousProvider::with_env_key(key(), ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://evil.example/v1",
+            "https://inference-api.nousresearch.com.evil.example/v1",
+            "https://inference-api.nousresearch.com@evil.example/v1",
+            "https://nousresearch.com/v1",
+            "https://inference-api.nousresearch.com:8443/v1",
+            "http://inference-api.nousresearch.com/v1",
+            "not a url",
+        ] {
+            let err = NousProvider::with_env_key(key(), bad).err().expect(bad);
+            assert!(!err.contains("sk-test"), "{err}");
+        }
+    }
+
+    #[test]
+    fn env_key_must_be_present_and_is_trimmed() {
+        let err = NousProvider::with_env_key(None, NOUS_BASE_URL).err().unwrap();
+        assert!(err.contains(API_KEY_ENV), "{err}");
+        assert!(NousProvider::with_env_key(Some(" \n".into()), NOUS_BASE_URL).is_err());
+        let p = NousProvider::with_env_key(Some("sk-test\n".into()), NOUS_BASE_URL).unwrap();
+        assert_eq!(p.api_key, "sk-test");
     }
 }

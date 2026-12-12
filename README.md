@@ -23,6 +23,7 @@ use wyrtloom_core::provider::{GenerationRequest, LlmProvider, Message};
 use wyrtloom_provider_nous::NousProvider;
 
 let provider = NousProvider::from_env()?;            // reads NOUS_API_KEY
+// or: NousProvider::from_env_at(base_url)?;         // configured URL; hosted endpoint or loopback only
 // or: NousProvider::hosted("sk-...")?;               // explicit key
 // or: NousProvider::new("sk-...", "https://...")?;   // explicit key + base URL
 
