@@ -7,6 +7,9 @@
   (`NousProvider::via_local_proxy`, or `from_env_at` with `NOUS_API_KEY` unset). If the proxy is
   signed out, the error says how to sign in.
 
+- Replies that have to be JSON are held to their JSON Schema (`generate_json`), except by models that
+  refuse that.
+
 ### Changed
 - Waits 30 seconds plus 1 second per 20 tokens allowed, instead of always 30 seconds.
 

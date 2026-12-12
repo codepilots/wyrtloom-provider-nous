@@ -14,6 +14,8 @@
 //! All wire encoding/decoding lives in pure, side-effect-free helpers so the test
 //! suite exercises the full contract with zero network access.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use wyrtloom_core::provider::{
@@ -56,6 +58,8 @@ pub struct NousProvider {
     /// `None` for a local proxy that adds the credential itself.
     api_key: Option<String>,
     client: reqwest::blocking::Client,
+    /// Models that refused a request for JSON of a given shape.
+    unshaped: Mutex<HashSet<ModelId>>,
 }
 
 impl NousProvider {
@@ -92,7 +96,7 @@ impl NousProvider {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        Ok(Self { base_url, api_key, client })
+        Ok(Self { base_url, api_key, client, unshaped: Mutex::default() })
     }
 
     /// Construct against the hosted Nous Portal endpoint with an explicit key.
@@ -153,21 +157,29 @@ impl NousProvider {
     }
 }
 
-impl LlmProvider for NousProvider {
-    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+/// How a chat request went.
+enum Sent {
+    Reply(GenerationResponse),
+    /// The API found fault with the request itself.
+    Refused(ProviderError),
+}
+
+impl NousProvider {
+    fn chat(&self, req: &GenerationRequest, schema: Option<&str>) -> Result<Sent, ProviderError> {
         // A zero output budget cannot be honoured (the API floor is 1 token), and
         // silently raising it would violate the contract's "must respect the budget".
         if req.max_output_tokens == 0 {
             return Err(ProviderError::BudgetExceeded);
         }
-        let body = build_chat_body(&req);
+        let body = with_schema(build_chat_body(req), schema)?;
         let url = format!("{}/chat/completions", self.base_url);
 
         let wait = patience(req.max_output_tokens);
         let resp = self
             .authorized(self.client.post(&url))
             .timeout(wait)
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             // Categorise transport failures without leaking host/internal detail (finding 021).
             .map_err(|e| {
@@ -180,15 +192,45 @@ impl LlmProvider for NousProvider {
                 }
             })?;
 
-        if let Some(err) = self.failure(resp.status().as_u16()) {
-            return Err(err);
+        let status = resp.status().as_u16();
+        if let Some(err) = self.failure(status) {
+            return if matches!(status, 400 | 404 | 422) { Ok(Sent::Refused(err)) } else { Err(err) };
         }
 
         let bytes = read_bounded_body(resp)?;
         let json: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| ProviderError::Transport("response decode failed".into()))?;
 
-        parse_chat_response(&json, &req.model)
+        parse_chat_response(&json, &req.model).map(Sent::Reply)
+    }
+}
+
+impl LlmProvider for NousProvider {
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+        match self.chat(&req, None)? {
+            Sent::Reply(reply) => Ok(reply),
+            Sent::Refused(err) => Err(err),
+        }
+    }
+
+    /// Asks for the shape to be enforced. Not every model behind the API can do that, so
+    /// one that refuses is asked again without, and from then on always without.
+    fn generate_json(
+        &self,
+        req: GenerationRequest,
+        schema: &str,
+    ) -> Result<GenerationResponse, ProviderError> {
+        let unshaped = || self.unshaped.lock().unwrap_or_else(PoisonError::into_inner);
+        if !unshaped().contains(&req.model) {
+            if let Sent::Reply(reply) = self.chat(&req, Some(schema))? {
+                return Ok(reply);
+            }
+            let reply = self.generate(req.clone())?;
+            // Only now is it clear that the shape was the trouble.
+            unshaped().insert(req.model);
+            return Ok(reply);
+        }
+        self.generate(req)
     }
 
     fn models(&self) -> Vec<ModelDescriptor> {
@@ -335,6 +377,23 @@ fn build_chat_body(req: &GenerationRequest) -> serde_json::Value {
         "max_tokens": max_tokens,
         "stream": false,
     })
+}
+
+/// The text of `body`, with a demand for JSON of the shape `schema` if there is one. The
+/// schema goes in as it is: a [`serde_json::Value`] would sort its fields, and models
+/// fill them in in the order given.
+fn with_schema(body: serde_json::Value, schema: Option<&str>) -> Result<String, ProviderError> {
+    let mut text = body.to_string();
+    if let Some(schema) = schema {
+        if !serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| s.is_object()) {
+            return Err(ProviderError::Provider("the schema is not a JSON object".into()));
+        }
+        text.pop();
+        text.push_str(&format!(
+            r#","response_format":{{"type":"json_schema","json_schema":{{"name":"reply","strict":true,"schema":{schema}}}}}}}"#
+        ));
+    }
+    Ok(text)
 }
 
 /// Map an HTTP status to a [`ProviderError`], or `None` for success (`2xx`).
@@ -783,6 +842,63 @@ mod tests {
             sent.to_lowercase()
         });
         (NousProvider::with_env_key(key.map(String::from), &url).unwrap(), server)
+    }
+
+    /// Answers requests in turn with a status and [`REPLY`], and returns what was sent.
+    fn answers(
+        statuses: &'static [&'static str],
+    ) -> (NousProvider, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            statuses
+                .iter()
+                .map(|status| {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let mut sent = String::new();
+                    let mut buf = [0; 4096];
+                    while !sent.ends_with('}') {
+                        let n = conn.read(&mut buf).unwrap();
+                        assert!(n > 0, "request ended early: {sent}");
+                        sent.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                    let len = REPLY.len();
+                    write!(
+                        conn,
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n{REPLY}"
+                    )
+                    .unwrap();
+                    sent
+                })
+                .collect()
+        });
+        (NousProvider::via_local_proxy(url).unwrap(), server)
+    }
+
+    #[test]
+    fn a_shape_is_asked_for_until_a_model_refuses_it() {
+        let schema = r#"{"type":"object","z":1,"a":2}"#;
+        let (p, server) = answers(&["200 OK", "400 Bad Request", "200 OK", "200 OK", "200 OK"]);
+        let ask = |model: &str| p.generate_json(req(model, 16), schema).unwrap().full_text();
+        assert_eq!([ask("good"), ask("bad"), ask("bad"), ask("good")], ["hi"; 4]);
+        let shaped: Vec<bool> = server.join().unwrap().iter().map(|s| s.contains(schema)).collect();
+        assert_eq!(shaped, [true, true, false, false, true]);
+
+        let body = with_schema(build_chat_body(&req("m", 1)), Some(schema)).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["a"], 2);
+        assert!(with_schema(body, Some("{} , \"x\":{}")).is_err());
+    }
+
+    #[test]
+    fn other_failures_are_not_taken_for_a_refused_shape() {
+        let (p, server) = answers(&["429 Too Many Requests", "400 Bad Request", "400 Bad Request", "200 OK"]);
+        let ask = || p.generate_json(req("m", 16), "{}");
+        assert!(matches!(ask(), Err(ProviderError::RateLimited)));
+        assert!(ask().is_err(), "it fails without the shape too");
+        assert!(ask().is_ok());
+        assert!(server.join().unwrap()[3].contains("response_format"));
     }
 
     const REPLY: &str = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
