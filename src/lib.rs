@@ -244,20 +244,20 @@ impl LlmProvider for NousProvider {
     }
 
     fn models(&self) -> Vec<ModelDescriptor> {
+        self.offer().unwrap_or_default()
+    }
+
+    fn offer(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
         let url = format!("{}/models", self.base_url);
-        let Ok(resp) = self.authorized(self.client.get(&url)).send() else {
-            return vec![];
-        };
-        if map_status(resp.status().as_u16()).is_some() {
-            return vec![];
+        let resp = self.authorized(self.client.get(&url)).send();
+        let resp = resp.map_err(|_| ProviderError::Transport("nothing answers there".into()))?;
+        if let Some(error) = map_status(resp.status().as_u16()) {
+            return Err(error);
         }
-        let Ok(bytes) = read_bounded_body(resp) else {
-            return vec![];
-        };
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return vec![];
-        };
-        parse_models(&json)
+        let bytes = read_bounded_body(resp)?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| ProviderError::Provider("what answers there has no list of models".into()))?;
+        Ok(parse_models(&json))
     }
 }
 
@@ -516,6 +516,7 @@ fn parse_models(json: &serde_json::Value) -> Vec<ModelDescriptor> {
                 description,
                 cost_per_input_token: per_token("prompt"),
                 cost_per_output_token: per_token("completion"),
+                context_tokens: m.get("context_length").and_then(|n| n.as_u64()).and_then(|n| u32::try_from(n).ok()),
             })
         })
         .collect()
@@ -770,7 +771,7 @@ mod tests {
     fn parse_models_reads_ids_and_pricing() {
         let json = serde_json::json!({
             "data": [
-                { "id": "nousresearch/hermes-4-405b", "name": "Hermes 4 405B",
+                { "id": "nousresearch/hermes-4-405b", "name": "Hermes 4 405B", "context_length": 131072,
                   "pricing": { "prompt": "0.0000000900", "completion": "0.0000003700" } },
                 { "id": "expensive/model", "name": "Pricey",
                   "pricing": { "prompt": "0.0000050000", "completion": "0.0000100000" } },
