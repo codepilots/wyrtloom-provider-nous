@@ -14,13 +14,13 @@
 //! All wire encoding/decoding lives in pure, side-effect-free helpers so the test
 //! suite exercises the full contract with zero network access.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, MessageRole, ModelDescriptor,
-    ProviderError, Usage,
+    Price, ProviderError, Usage,
 };
 use wyrtloom_core::settings::{Field, Settings};
 use wyrtloom_core::types::{ModelId, Money};
@@ -70,6 +70,8 @@ pub struct NousProvider {
     client: reqwest::blocking::Client,
     /// Models that refused a request for JSON of a given shape.
     unshaped: Mutex<HashSet<ModelId>>,
+    /// Prices from the list of models, once it was read.
+    prices: Mutex<Option<HashMap<ModelId, Price>>>,
 }
 
 impl NousProvider {
@@ -106,7 +108,7 @@ impl NousProvider {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        Ok(Self { base_url, api_key, client, unshaped: Mutex::default() })
+        Ok(Self { base_url, api_key, client, unshaped: Mutex::default(), prices: Mutex::default() })
     }
 
     /// Construct against the hosted Nous Portal endpoint with an explicit key.
@@ -162,6 +164,8 @@ impl NousProvider {
     fn failure(&self, status: u16) -> Option<ProviderError> {
         match status {
             401 if self.api_key.is_none() => Some(ProviderError::Provider(PROXY_SIGNED_OUT.into())),
+            // It also means that no key was sent, which is not so here.
+            402 if self.api_key.is_some() => Some(ProviderError::UsedUp),
             _ => map_status(status),
         }
     }
@@ -211,7 +215,40 @@ impl NousProvider {
         let json: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| ProviderError::Transport("response decode failed".into()))?;
 
-        parse_chat_response(&json, &req.model).map(Sent::Reply)
+        let mut reply = parse_chat_response(&json, &req.model)?;
+        if reply.usage.cost.is_none() {
+            reply.usage.cost = self.listed_cost(&req.model, &reply.usage);
+        }
+        Ok(Sent::Reply(reply))
+    }
+
+    fn list(&self, wait: Duration) -> Result<Vec<ModelDescriptor>, ProviderError> {
+        let url = format!("{}/models", self.base_url);
+        let resp = self.authorized(self.client.get(&url)).timeout(wait).send();
+        let resp = resp.map_err(|_| ProviderError::Transport("nothing answers there".into()))?;
+        if let Some(error) = map_status(resp.status().as_u16()) {
+            return Err(error);
+        }
+        let bytes = read_bounded_body(resp)?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| ProviderError::Provider("what answers there has no list of models".into()))?;
+        Ok(parse_models(&json))
+    }
+
+    /// What a call cost by the list of models, which is read once. `None` if that does not
+    /// say, as for long requests that cost more than the listed price.
+    fn listed_cost(&self, model: &str, usage: &Usage) -> Option<Money> {
+        let mut prices = self.prices.lock().unwrap_or_else(PoisonError::into_inner);
+        if prices.is_none() {
+            // The reply is already here, so it does not wait long.
+            let models = self.list(Duration::from_secs(10)).ok()?;
+            *prices = Some(models.into_iter().filter_map(|m| Some((m.id, m.price?))).collect());
+        }
+        let price = prices.as_ref()?.get(model)?;
+        if price.more_above.is_some_and(|most| usage.input_tokens >= most) {
+            return None;
+        }
+        Some(Money::usd((usage.input_tokens as f64 * price.input + usage.output_tokens as f64 * price.output) / 1e6))
     }
 }
 
@@ -248,16 +285,7 @@ impl LlmProvider for NousProvider {
     }
 
     fn offer(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
-        let url = format!("{}/models", self.base_url);
-        let resp = self.authorized(self.client.get(&url)).send();
-        let resp = resp.map_err(|_| ProviderError::Transport("nothing answers there".into()))?;
-        if let Some(error) = map_status(resp.status().as_u16()) {
-            return Err(error);
-        }
-        let bytes = read_bounded_body(resp)?;
-        let json: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| ProviderError::Provider("what answers there has no list of models".into()))?;
-        Ok(parse_models(&json))
+        self.list(Duration::from_secs(30))
     }
 }
 
@@ -517,9 +545,23 @@ fn parse_models(json: &serde_json::Value) -> Vec<ModelDescriptor> {
                 cost_per_input_token: per_token("prompt"),
                 cost_per_output_token: per_token("completion"),
                 context_tokens: m.get("context_length").and_then(|n| n.as_u64()).and_then(|n| u32::try_from(n).ok()),
+                price: pricing.and_then(listed_price),
+                in_plan: false,
             })
         })
         .collect()
+}
+
+/// The price for a million tokens, from the `pricing` of a model in the catalog.
+fn listed_price(pricing: &serde_json::Value) -> Option<Price> {
+    let per_million = |field: &str| {
+        let dollars = pricing.get(field).and_then(price_field_to_f64)? * 1_000_000.0;
+        // Without the noise of the multiplication.
+        Some((dollars * 1e6).round() / 1e6)
+    };
+    let price = Price::per_million(per_million("prompt")?, per_million("completion")?)?;
+    let steps = pricing.get("overrides").and_then(|o| o.as_array()).into_iter().flatten();
+    Some(Price { more_above: steps.filter_map(|o| o.get("min_prompt_tokens")?.as_u64()).min(), ..price })
 }
 
 /// OpenRouter pricing values arrive as strings (e.g. `"0.0000000900"`); accept
@@ -634,6 +676,19 @@ mod tests {
         let p = NousProvider::new("sk-test", "https://127.0.0.1:19999/v1").unwrap();
         let err = p.generate(req("Hermes-4-405B", 16)).unwrap_err();
         assert!(matches!(err, ProviderError::Transport(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn the_cost_of_other_models_comes_from_the_list() {
+        let p = NousProvider::new("sk-test", "https://127.0.0.1:19999/v1").unwrap();
+        let usage = |input_tokens| Usage { input_tokens, output_tokens: 1000, cost: None };
+        assert_eq!(p.listed_cost("a/m", &usage(1000)), None, "nothing answers there");
+        let price = Price { input: 4.0, output: 20.0, more_above: Some(200_000) };
+        *p.prices.lock().unwrap() = Some([("a/m".to_string(), price)].into());
+        assert_eq!(p.listed_cost("a/m", &usage(1000)), Some(Money::usd(0.024)));
+        assert_eq!(p.listed_cost("a/m", &usage(200_000)), None, "it costs more than the listed price");
+        assert_eq!(p.listed_cost("b/m", &usage(1000)), None);
+        assert!(matches!(p.failure(402), Some(ProviderError::UsedUp)));
     }
 
     // 4 — status mapping + opacity
@@ -768,6 +823,17 @@ mod tests {
 
     // 10 — models catalog parsing
     #[test]
+    fn the_price_of_a_million_tokens_is_read() {
+        let pricing = serde_json::json!({ "prompt": "0.0000040000", "completion": 0.00002, "overrides": [{ "min_prompt_tokens": 200000 }] });
+        assert_eq!(listed_price(&pricing), Some(Price { input: 4.0, output: 20.0, more_above: Some(200000) }));
+        let free = serde_json::json!({ "prompt": "0", "completion": "0" });
+        assert_eq!(listed_price(&free), Price::per_million(0.0, 0.0));
+        for odd in [serde_json::json!({ "prompt": "-1", "completion": "-1" }), serde_json::json!({ "prompt": "1" })] {
+            assert_eq!(listed_price(&odd), None);
+        }
+    }
+
+    #[test]
     fn parse_models_reads_ids_and_pricing() {
         let json = serde_json::json!({
             "data": [
@@ -884,7 +950,10 @@ mod tests {
                 })
                 .collect()
         });
-        (NousProvider::via_local_proxy(url).unwrap(), server)
+        let provider = NousProvider::via_local_proxy(url).unwrap();
+        // So that it does not ask this server for them.
+        *provider.prices.lock().unwrap() = Some(HashMap::new());
+        (provider, server)
     }
 
     #[test]

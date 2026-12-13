@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Prices from the list of models: shown when choosing, and used for the cost of calls.
+- `402` with a key is reported as used up.
 - `offer` lists the models at an address for a person to pick from, with their context size if known.
 - `settings` describes the plugin for the dashboard: whether its key is set, never the key.
 
